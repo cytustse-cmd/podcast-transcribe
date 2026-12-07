@@ -103,6 +103,18 @@ def last_segment_end(seg_path):
     return end
 
 
+def trim_partial_line(seg_path):
+    """中断可能留下没写完的最后一行；截掉它，避免续写的第一段被拼进残行。"""
+    with open(seg_path, "rb+") as fh:
+        data = fh.read()
+        if data and not data.endswith(b"\n"):
+            fh.truncate(data.rfind(b"\n") + 1)
+
+
+def audio_fingerprint(path):
+    return f"{os.path.basename(path)}:{os.path.getsize(path)}"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("audio")
@@ -122,18 +134,23 @@ def main():
     done_path = os.path.join(args.outdir, "progress.json")
     start = args.start
     resume = False
-    if not args.fresh:
-        prev_end = last_segment_end(seg_path)
-        if prev_end is not None:
-            resume = True
-            start = max(start, prev_end)
-        if os.path.exists(done_path):
-            with open(done_path, encoding="utf-8") as fh:
-                start = max(start, json.load(fh).get("next_start", 0.0))
-        if resume:
-            print(f"[resume] 从 {start:.1f}s 继续（--fresh 可重新开始）", flush=True)
-    elif os.path.exists(done_path):
-        os.remove(done_path)
+    fp = audio_fingerprint(args.audio)
+    prev = {}
+    if os.path.exists(done_path):
+        with open(done_path, encoding="utf-8") as fh:
+            prev = json.load(fh)
+    prev_end = last_segment_end(seg_path)
+    if not args.fresh and (prev_end is not None or prev):
+        if prev.get("audio") != fp:
+            raise SystemExit(f"{args.outdir} 里是另一份音频的进度（{prev.get('audio', '未知')}）："
+                             "换一个 --outdir，或加 --fresh 覆盖")
+        resume = True
+        if os.path.exists(seg_path):
+            trim_partial_line(seg_path)
+        start = max(start, prev_end or 0.0, prev.get("next_start") or 0.0)
+        print(f"[resume] 从 {start:.1f}s 继续（--fresh 可重新开始）", flush=True)
+    with open(done_path, "w", encoding="utf-8") as fh:
+        json.dump({"audio": fp, "next_start": start}, fh)
 
     t_dec = time.time()
     audio = decode(args.audio, start, args.end)
@@ -157,7 +174,7 @@ def main():
     print(f"[load] {args.model} int8 threads={args.threads}，{time.time() - t_load:.1f}s", flush=True)
 
     variants, hotwords = load_terms(args.terms)
-    out = open(seg_path, "a" if resume or start > 0 else "w", encoding="utf-8")
+    out = open(seg_path, "a" if resume else "w", encoding="utf-8")
     t0 = time.time()
     n = 0
     flagged = 0
@@ -196,7 +213,7 @@ def main():
                   f"{seg.end / max(el, 1e-9):.2f}x", flush=True)
     out.close()
     with open(done_path, "w", encoding="utf-8") as fh:
-        json.dump({"next_start": round(start + dur, 2)}, fh)
+        json.dump({"audio": fp, "next_start": round(start + dur, 2)}, fh)
     wall = time.time() - t0
     print(f"[done] {n} 段，{dur:.0f}s 音频用 {wall:.0f}s（{dur / max(wall, 1e-9):.2f}x 实时），"
           f"复核 {flagged} 段，自动订正 {sum(corrections.values())} 处", flush=True)

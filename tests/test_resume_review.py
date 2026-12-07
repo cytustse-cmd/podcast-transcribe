@@ -45,3 +45,14 @@ def test_make_review_cli(tmp_path):
     review = (tmp_path / "review.md").read_text(encoding="utf-8")
     assert "存疑" in review and "有数字5" in review and "正常" not in review
     assert (tmp_path / "blocks.txt").exists()
+
+
+def test_trim_partial_line(tmp_path):
+    from transcribe_fast import trim_partial_line
+    p = tmp_path / "segments.jsonl"
+    write(p, [seg(0, 3)], tail='{"start": 3, "en')
+    trim_partial_line(str(p))
+    assert p.read_text(encoding="utf-8").endswith("}\n")
+    before = p.read_bytes()
+    trim_partial_line(str(p))
+    assert p.read_bytes() == before
