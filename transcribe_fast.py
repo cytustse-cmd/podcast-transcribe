@@ -212,6 +212,7 @@ def main():
 
     variants, hotwords = load_terms(args.terms)
     windows = AudioWindows(iter_pcm(args.audio, start, args.end), start)
+    windows.get(start, args.window)  # 先确认音频能解码，再动已有的 segments.jsonl
     out = open(seg_path, "a" if resume else "w", encoding="utf-8")
     t0 = time.time()
     n = 0
