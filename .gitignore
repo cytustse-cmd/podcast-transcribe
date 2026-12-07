@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+
+# 素材与产物（含版权内容，不入库）
+*.m4a
+*.mp3
+*.wav
+models/
+out*/
+segments.jsonl
+transcript.md
+bench/results.jsonl
+bench/out_*.txt
