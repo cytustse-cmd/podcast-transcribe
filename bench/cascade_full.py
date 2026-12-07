@@ -2,7 +2,7 @@
 
     python3 cascade_full.py --fast out_fast/segments.jsonl \
         --slow medium_raw/segments.jsonl --audio 音频.wav \
-        --ref 校订稿.txt --q 0.25
+        --ref 校订稿.txt --q 0.25 [--fast-wall 334 --slow-speed 2.28]
 """
 import argparse
 import difflib
@@ -19,7 +19,8 @@ W = 15.0
 
 
 def load(path):
-    return [json.loads(l) for l in open(path)]
+    with open(path, encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
 
 
 def fold(s):
@@ -42,10 +43,15 @@ def main():
     ap.add_argument("--ref", required=True, help="人工校订稿，纯文本")
     ap.add_argument("--q", type=float, default=0.25, help="重解最分歧的前百分之几")
     ap.add_argument("--threads", type=int, default=4)
-    a = ap.parse_args()
-    medium = load(a.slow)
-    turbo = load(a.fast)
-    R = ref(a.ref)
+    ap.add_argument("--fast-wall", type=float, default=None, help="快模型整集实测耗时（秒），用于估算成本")
+    ap.add_argument("--slow-speed", type=float, default=None, help="慢模型整集实测倍速，用于估算成本")
+    args = ap.parse_args()
+    medium = load(args.slow)
+    turbo = load(args.fast)
+    R = ref(args.ref)
+    if not R:
+        raise SystemExit("参考稿为空")
+    span_end = max(s["end"] for s in medium + turbo)
 
     def cer(segs_or_text):
         t = segs_or_text if isinstance(segs_or_text, str) else "".join(s["text"] for s in segs_or_text)
@@ -57,16 +63,15 @@ def main():
     print(f"[基线] medium b5 : CER {c_m:.2%}  {n_m} 字")
     print(f"[基线] turbo  b1 : CER {c_t:.2%}  {n_t} 字", flush=True)
 
-    import difflib
     wins, t = [], 0.0
-    while t < 2100:
-        a = norm(fold(bucket(medium, t, t + W)))
-        b = norm(fold(bucket(turbo, t, t + W)))
-        if len(a) > 4 and len(b) > 4:
-            wins.append((t, difflib.SequenceMatcher(None, a, b).ratio()))
+    while t < span_end:
+        tm = norm(fold(bucket(medium, t, t + W)))
+        tf = norm(fold(bucket(turbo, t, t + W)))
+        if len(tm) > 4 and len(tf) > 4:
+            wins.append((t, difflib.SequenceMatcher(None, tm, tf).ratio()))
         t += W
     wins.sort(key=lambda x: x[1])
-    k = int(len(wins) * a.q)
+    k = int(len(wins) * args.q)
     picked = sorted(w[0] for w in wins[:k])
     spans = []
     for s in picked:
@@ -74,12 +79,12 @@ def main():
             spans[-1] = (spans[-1][0], s + W - spans[-1][0])
         else:
             spans.append((s, W))
-    total = sum(l for _, l in spans)
+    total = sum(length for _, length in spans)
     print(f"[分歧门控] 选中 {k}/{len(wins)} 窗口 → {len(spans)} 段，共 {total:.0f}s "
-          f"({total / 2097:.0%} 音频)", flush=True)
+          f"({total / span_end:.0%} 音频)", flush=True)
 
     import av
-    c = av.open(a.audio)
+    c = av.open(args.audio)
     st = c.streams.audio[0]
     res = av.AudioResampler(format="s16", layout="mono", rate=16000)
     chunks = []
@@ -89,7 +94,7 @@ def main():
     audio = np.concatenate(chunks).astype(np.float32) / 32768.0
 
     from faster_whisper import WhisperModel
-    m = WhisperModel("medium", device="cpu", compute_type="int8", cpu_threads=a.threads)
+    m = WhisperModel("medium", device="cpu", compute_type="int8", cpu_threads=args.threads)
     t0 = time.time()
     fixed = []
     for start, length in spans:
@@ -98,14 +103,14 @@ def main():
                                vad_filter=True, condition_on_previous_text=False)
         fixed.append((start, start + length, [s.text for s in segs]))
     el = time.time() - t0
-    print(f"[重解] {total:.0f}s 音频耗时 {el:.0f}s（{total / el:.2f}x）", flush=True)
+    print(f"[重解] {total:.0f}s 音频耗时 {el:.0f}s（{total / max(el, 1e-9):.2f}x）", flush=True)
 
     text, used = [], set()
     for s in turbo:
         mid = (s["start"] + s["end"]) / 2
         hit = None
-        for idx, (a, b, t) in enumerate(fixed):
-            if a <= mid < b:
+        for idx, (lo, hi, _) in enumerate(fixed):
+            if lo <= mid < hi:
                 hit = idx
                 break
         if hit is None:
@@ -116,9 +121,12 @@ def main():
     joined = "".join(text)
     c_h, n_h = cer(joined)
     print(f"[合并] CER {c_h:.2%}  {n_h} 字  ← turbo {c_t:.2%} / medium {c_m:.2%}")
-    base = 2097 / 2.28
-    print(f"[成本] turbo 334s + 重解 {el:.0f}s ≈ {334 + el:.0f}s；纯 medium ≈ {base:.0f}s；"
-          f"相对提速 {base / (334 + el):.2f}x")
+    if args.fast_wall and args.slow_speed:
+        dur = len(audio) / 16000
+        base = dur / args.slow_speed
+        cost = args.fast_wall + el
+        print(f"[成本] 快模型 {args.fast_wall:.0f}s + 重解 {el:.0f}s ≈ {cost:.0f}s；"
+              f"纯慢模型 ≈ {base:.0f}s；相对提速 {base / cost:.2f}x")
     print(joined[:200])
 
 

@@ -27,12 +27,12 @@ def cpu_model():
 
 
 def flags():
-    raw = read("/proc/cpuinfo", "")
-    out = []
-    for f in ("avx512f", "avx2", "fma", "f16c"):
-        if f in raw:
-            out.append(f)
-    return out
+    have = set()
+    for line in read("/proc/cpuinfo", "").splitlines():
+        if line.lower().startswith("flags"):
+            have = set(line.split(":", 1)[1].split())
+            break
+    return [f for f in ("avx512f", "avx2", "fma", "f16c") if f in have]
 
 
 def cgroup_cpu_quota():
@@ -69,25 +69,17 @@ DISTS = {"opencc": "opencc-python-reimplemented", "av": "av",
 
 
 def pkg_versions():
+    from importlib.metadata import PackageNotFoundError, version
     out = {}
     for m in ("faster_whisper", "ctranslate2", "av", "numpy", "onnxruntime", "opencc"):
-        v = getattr(__import__(m), "__version__", None) if _has(m) else None
-        if not v:
+        try:
+            out[m] = version(DISTS.get(m, m))
+        except PackageNotFoundError:
             try:
-                from importlib.metadata import version
-                v = version(DISTS.get(m, m))
+                out[m] = getattr(__import__(m), "__version__", None)
             except Exception:
-                v = None
-        out[m] = v
+                out[m] = None
     return out
-
-
-def _has(name):
-    try:
-        __import__(name)
-        return True
-    except Exception:
-        return False
 
 
 def gpu():

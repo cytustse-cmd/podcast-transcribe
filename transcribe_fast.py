@@ -9,9 +9,9 @@ import argparse
 import json
 import os
 import re
-import sys
 import time
 from collections import Counter
+from functools import lru_cache
 
 import numpy as np
 
@@ -36,33 +36,71 @@ def decode(path, start=0.0, end=0.0):
             if end and t1 > end:
                 a = a[: int((end - t0) * SR)]
             chunks.append(a)
+    c.close()
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
     return np.concatenate(chunks).astype(np.float32) / 32768.0
 
 
 def load_terms(path):
     if not path or not os.path.exists(path):
         return {}, []
-    d = json.load(open(path))
+    with open(path, encoding="utf-8") as fh:
+        d = json.load(fh)
     return d.get("variants", {}), d.get("hotwords", [])
 
 
-def build_prompt(hotwords, tail=""):
-    return tail
+@lru_cache(maxsize=8)
+def _variant_regex(items):
+    alts = []
+    for bad, good in sorted(items, key=lambda kv: -len(kv[0])):
+        alt = re.escape(bad)
+        if good.startswith(bad) and len(good) > len(bad):
+            # 前缀保护：已是正确写法（如“珠玑巷”）时不再扩写成“珠玑巷巷”
+            alt += "(?!" + re.escape(good[len(bad):]) + ")"
+        alts.append(alt)
+    return re.compile("|".join(alts)) if alts else None
 
 
 def autocorrect(text, variants):
+    """按错写→正写映射单遍替换：长词优先，替换结果不会被后续规则二次改写。"""
     hits = Counter()
-    for bad, good in sorted(variants.items(), key=lambda kv: -len(kv[0])):
-        if bad == good or bad not in text:
-            continue
-        if good.startswith(bad) and len(good) > len(bad):
-            pat = re.compile(re.escape(bad) + "(?!" + re.escape(good[len(bad)]) + ")")
-        else:
-            pat = re.compile(re.escape(bad))
-        text, n = pat.subn(good, text)
-        if n:
-            hits[f"{bad}→{good}"] += n
-    return text, hits
+    items = tuple(sorted((b, g) for b, g in variants.items() if b and b != g))
+    pat = _variant_regex(items)
+    if pat is None:
+        return text, hits
+
+    def sub(m):
+        bad = m.group(0)
+        good = variants[bad]
+        hits[f"{bad}→{good}"] += 1
+        return good
+
+    return pat.sub(sub, text), hits
+
+
+_CJK = r"[\u3400-\u9fff\uf900-\ufaff]"
+_HALF2FULL = {",": "，", "?": "？", "!": "！", ";": "；", ":": "："}
+_PUNCT_RE = re.compile(rf"(?<={_CJK})\s*([,?!;:])\s*|\s*([,?!;:])\s*(?={_CJK})")
+
+
+def normalize_punct(text):
+    """紧挨汉字的半角标点转全角（“回来以后,大家” → “回来以后，大家”），英文与数字里的不动。"""
+    return _PUNCT_RE.sub(lambda m: _HALF2FULL[m.group(1) or m.group(2)], text)
+
+
+def last_segment_end(seg_path):
+    """segments.jsonl 中最后一条完整记录的 end；文件不存在或为空返回 None。"""
+    if not os.path.exists(seg_path):
+        return None
+    end = None
+    with open(seg_path, encoding="utf-8") as fh:
+        for line in fh:
+            try:
+                end = json.loads(line)["end"]
+            except (ValueError, KeyError):
+                continue
+    return end
 
 
 def main():
@@ -76,21 +114,34 @@ def main():
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--end", type=float, default=0.0)
     ap.add_argument("--low", type=float, default=-0.75, help="avg_logprob 低于此值进入复核清单")
+    ap.add_argument("--fresh", action="store_true", help="忽略已有进度，覆盖 outdir 里的 segments.jsonl")
     args = ap.parse_args()
 
     os.makedirs(args.outdir, exist_ok=True)
     seg_path = os.path.join(args.outdir, "segments.jsonl")
     done_path = os.path.join(args.outdir, "progress.json")
     start = args.start
-    if os.path.exists(done_path):
-        prev = json.load(open(done_path))
-        start = max(start, prev.get("next_start", 0.0))
-        print(f"[resume] 从 {start:.1f}s 继续", flush=True)
+    resume = False
+    if not args.fresh:
+        prev_end = last_segment_end(seg_path)
+        if prev_end is not None:
+            resume = True
+            start = max(start, prev_end)
+        if os.path.exists(done_path):
+            with open(done_path, encoding="utf-8") as fh:
+                start = max(start, json.load(fh).get("next_start", 0.0))
+        if resume:
+            print(f"[resume] 从 {start:.1f}s 继续（--fresh 可重新开始）", flush=True)
+    elif os.path.exists(done_path):
+        os.remove(done_path)
 
     t_dec = time.time()
     audio = decode(args.audio, start, args.end)
     dur = len(audio) / SR
     print(f"[decode] {dur:.1f}s 音频，耗时 {time.time() - t_dec:.1f}s", flush=True)
+    if dur < 0.5:
+        print("[done] 没有剩余音频需要转写", flush=True)
+        return
 
     cc = None
     try:
@@ -106,9 +157,8 @@ def main():
     print(f"[load] {args.model} int8 threads={args.threads}，{time.time() - t_load:.1f}s", flush=True)
 
     variants, hotwords = load_terms(args.terms)
-    out = open(seg_path, "a" if start > 0 else "w")
+    out = open(seg_path, "a" if resume or start > 0 else "w", encoding="utf-8")
     t0 = time.time()
-    tail = ""
     n = 0
     flagged = 0
     corrections = Counter()
@@ -123,6 +173,7 @@ def main():
         raw = seg.text.strip()
         if cc is not None:
             raw = cc.convert(raw)
+        raw = normalize_punct(raw)
         text, hits = autocorrect(raw, variants)
         corrections.update(hits)
         rec = {
@@ -139,17 +190,15 @@ def main():
         out.write(json.dumps(rec, ensure_ascii=False) + "\n")
         out.flush()
         n += 1
-        if n % 20 == 0:
-            json.dump({"done_until": round(start + seg.end, 2)},
-                      open(done_path, "w"))
         if n % 50 == 0:
             el = time.time() - t0
             print(f"  {n} 段 / 走到 {start + seg.end:.0f}s / {el:.0f}s / "
                   f"{seg.end / max(el, 1e-9):.2f}x", flush=True)
     out.close()
+    with open(done_path, "w", encoding="utf-8") as fh:
+        json.dump({"next_start": round(start + dur, 2)}, fh)
     wall = time.time() - t0
-    total = dur
-    print(f"[done] {n} 段，{total:.0f}s 音频用 {wall:.0f}s（{total / wall:.2f}x 实时），"
+    print(f"[done] {n} 段，{dur:.0f}s 音频用 {wall:.0f}s（{dur / max(wall, 1e-9):.2f}x 实时），"
           f"复核 {flagged} 段，自动订正 {sum(corrections.values())} 处", flush=True)
 
 

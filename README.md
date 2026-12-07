@@ -36,11 +36,12 @@
    - `avg_logprob < -0.7`：整集 981 段里只有 12 段触发，且同值扎堆（中位数 −0.14），完全不能用来定位错处。
    - 两遍分歧门控：28% 的短片段重解反而更慢（555 s 音频花 487 s，短片段 VAD 与加载开销吃掉收益），拼回去后 CER 从 11.67% 升到 12.28%。
 
-## 四、真正省人工的三件事
+## 四、真正省人工的四件事
 
 1. **简繁统一（OpenCC t2s）**：medium 原始输出里繁体字占比 2.2%，局部段落可达 11%，small 达 11.6%。上一版听写稿“统一为简体”这道工序，机器可以直接做掉。
 2. **专名词典自动订正**：在 8767 字真实输出上命中 15 处 / 7 类（朱鸡巷×6、朱吉祥×3、破地狱×2、书大招风、梁继超、星惠、真江）。带前缀保护，避免把“珠玑”误扩成“珠玑巷巷”。
-3. **hotwords 取代 initial_prompt**：faster-whisper 1.2 的 `hotwords=` 对每个窗口生效；把术语塞进 `initial_prompt` 会在低能量段诱发复读（实测出现“五号五号五号……”）。
+3. **半角标点归一**：紧挨汉字的 `, ? ! ; :` 自动转全角，英文与数字（如 `10:30`、`1.2,`）不动。
+4. **hotwords 取代 initial_prompt**：faster-whisper 1.2 的 `hotwords=` 对每个窗口生效；把术语塞进 `initial_prompt` 会在低能量段诱发复读（实测出现“五号五号五号……”）。
 
 ## 五、怎么选
 
@@ -59,6 +60,10 @@ python3 make_review.py out/segments.jsonl out
 ```
 
 产出：`segments.jsonl`（逐段，含 avg_logprob 与 review 标记）、`blocks.txt`（约 25 秒一块的阅读稿）、`review.md`（需人工看的段）。
-`terms.json` 放热词与错写映射；`--start/--end` 可分段续跑。
+`terms.json` 放热词与错写映射；改完词典可用 `python3 fixterms.py out/segments.jsonl` 不加载模型直接验证命中。
+
+**续跑**：中断后用同样的命令重跑即可，会从 `segments.jsonl` 最后一段的结束时间接着转；`--start/--end` 可分段跑，结果追加到同一文件。要从头来加 `--fresh`。
+
+**开发**：`pip install -r requirements-dev.txt && ruff check . && pytest -q`（单测不需要下载模型）。
 
 脚本：`transcribe_fast.py`（主流水线）、`env_report.py`（环境自检，出 JSON 便于贴 issue 对比）、`make_review.py`（成稿整理）、`fixterms.py`（词典订正验证）、`bench/bench.py`（横评台，需要自备切片与参考稿）、`bench/cascade_full.py`（级联实验，结论为不采用）。

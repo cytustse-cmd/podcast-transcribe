@@ -1,0 +1,6 @@
+# 单测与 lint 用；不含模型推理依赖（faster-whisper 仅在真正转写时需要）
+numpy>=1.26,<3
+av==12.0.0
+opencc-python-reimplemented==0.1.7
+pytest>=8
+ruff>=0.6
