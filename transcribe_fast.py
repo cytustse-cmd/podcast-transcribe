@@ -104,11 +104,17 @@ def last_segment_end(seg_path):
 
 
 def trim_partial_line(seg_path):
-    """中断可能留下没写完的最后一行；截掉它，避免续写的第一段被拼进残行。"""
+    """中断可能留下没写完的最后一行：解析不了就截掉，完整但缺换行就补上换行。"""
     with open(seg_path, "rb+") as fh:
         data = fh.read()
-        if data and not data.endswith(b"\n"):
-            fh.truncate(data.rfind(b"\n") + 1)
+        if not data or data.endswith(b"\n"):
+            return
+        cut = data.rfind(b"\n") + 1
+        try:
+            json.loads(data[cut:])
+            fh.write(b"\n")
+        except ValueError:
+            fh.truncate(cut)
 
 
 def audio_fingerprint(path):
@@ -135,12 +141,13 @@ def main():
     start = args.start
     resume = False
     fp = audio_fingerprint(args.audio)
-    prev = {}
-    if os.path.exists(done_path):
-        with open(done_path, encoding="utf-8") as fh:
-            prev = json.load(fh)
-    prev_end = last_segment_end(seg_path)
-    if not args.fresh and (prev_end is not None or prev):
+    prev, prev_end = {}, None
+    if not args.fresh:
+        if os.path.exists(done_path):
+            with open(done_path, encoding="utf-8") as fh:
+                prev = json.load(fh)
+        prev_end = last_segment_end(seg_path)
+    if prev_end is not None or prev:
         if prev.get("audio") != fp:
             raise SystemExit(f"{args.outdir} 里是另一份音频的进度（{prev.get('audio', '未知')}）："
                              "换一个 --outdir，或加 --fresh 覆盖")

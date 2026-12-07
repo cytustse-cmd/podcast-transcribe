@@ -56,3 +56,12 @@ def test_trim_partial_line(tmp_path):
     before = p.read_bytes()
     trim_partial_line(str(p))
     assert p.read_bytes() == before
+
+
+def test_trim_keeps_complete_line_without_newline(tmp_path):
+    from transcribe_fast import last_segment_end, trim_partial_line
+    p = tmp_path / "segments.jsonl"
+    write(p, [seg(0, 3)], tail=json.dumps(seg(3, 6)))
+    trim_partial_line(str(p))
+    assert last_segment_end(str(p)) == 6
+    assert p.read_text(encoding="utf-8").count("\n") == 2
