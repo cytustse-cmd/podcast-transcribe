@@ -26,9 +26,9 @@ def test_windows_buffer_stays_bounded():
     while True:
         a, last = w.get(pos, 60)
         peak = max(peak, len(w.buf))
+        pos += len(a) / SR
         if last:
             break
-        pos += len(a) / SR
     assert peak <= 61 * SR
     assert abs(pos - 3700) < 1
 
