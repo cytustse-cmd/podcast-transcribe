@@ -31,3 +31,11 @@ def test_windows_buffer_stays_bounded():
         pos += len(a) / SR
     assert peak <= 61 * SR
     assert abs(pos - 3700) < 1
+
+
+def test_window_that_ends_exactly_on_stream_end_is_last():
+    w = AudioWindows(chunks(20), t0=0.0)
+    a, last = w.get(0.0, 10)
+    assert not last
+    a, last = w.get(10.0, 10)
+    assert len(a) == 10 * SR and last

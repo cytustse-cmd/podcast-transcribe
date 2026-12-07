@@ -65,7 +65,7 @@ class AudioWindows:
         need = int(length * SR)
         parts = [self.buf]
         have = len(self.buf)
-        while have < need and not self.eof:
+        while have <= need and not self.eof:
             try:
                 a = next(self.chunks)
             except StopIteration:
