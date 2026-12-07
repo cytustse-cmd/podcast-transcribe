@@ -3,7 +3,7 @@
 用法：
   python3 transcribe_fast.py 音频.m4a --outdir out [--model large-v3-turbo]
                                  [--beam 1] [--threads 4] [--terms terms.json]
-                                 [--start 0] [--end 0]
+                                 [--start 0] [--end 0] [--window 600]
 """
 import argparse
 import json
@@ -18,28 +18,64 @@ import numpy as np
 SR = 16000
 
 
-def decode(path, start=0.0, end=0.0):
+def iter_pcm(path, start=0.0, end=0.0):
+    """流式解码成 16 kHz 单声道 float32 块，只产出 [start, end) 区间。"""
     import av
-    c = av.open(path)
-    s = c.streams.audio[0]
-    res = av.AudioResampler(format="s16", layout="mono", rate=SR)
-    chunks, t = [], 0.0
-    for f in c.decode(s):
-        for rf in res.resample(f):
-            a = rf.to_ndarray().reshape(-1)
-            t0, t1 = t, t + len(a) / SR
-            t = t1
-            if t1 <= start or (end and t0 >= end):
-                continue
-            if t0 < start:
-                a = a[int((start - t0) * SR):]
-            if end and t1 > end:
-                a = a[: int((end - t0) * SR)]
-            chunks.append(a)
-    c.close()
+    with av.open(path) as c:
+        res = av.AudioResampler(format="s16", layout="mono", rate=SR)
+        t = 0.0
+        for f in c.decode(c.streams.audio[0]):
+            for rf in res.resample(f):
+                a = rf.to_ndarray().reshape(-1)
+                t0, t1 = t, t + len(a) / SR
+                t = t1
+                if t1 <= start:
+                    continue
+                if end and t0 >= end:
+                    return
+                if t0 < start:
+                    a = a[int((start - t0) * SR):]
+                if end and t1 > end:
+                    a = a[: int((end - t0) * SR)]
+                yield a.astype(np.float32) / 32768.0
+
+
+def decode(path, start=0.0, end=0.0):
+    chunks = list(iter_pcm(path, start, end))
     if not chunks:
         return np.zeros(0, dtype=np.float32)
-    return np.concatenate(chunks).astype(np.float32) / 32768.0
+    return np.concatenate(chunks)
+
+
+class AudioWindows:
+    """按窗口取音频，内存只保留一个窗口，不随节目时长增长。"""
+
+    def __init__(self, chunks, t0):
+        self.chunks = iter(chunks)
+        self.buf = np.zeros(0, dtype=np.float32)
+        self.t0 = t0
+        self.eof = False
+
+    def get(self, frm, length):
+        """返回 (从 frm 起最多 length 秒的音频, 是否已到结尾)。"""
+        drop = int(round((frm - self.t0) * SR))
+        if drop > 0:
+            self.buf = self.buf[drop:]
+            self.t0 = frm
+        need = int(length * SR)
+        parts = [self.buf]
+        have = len(self.buf)
+        while have < need and not self.eof:
+            try:
+                a = next(self.chunks)
+            except StopIteration:
+                self.eof = True
+                break
+            parts.append(a)
+            have += len(a)
+        if len(parts) > 1:
+            self.buf = np.concatenate(parts)
+        return self.buf[:need], self.eof and have <= need
 
 
 def load_terms(path):
@@ -132,6 +168,8 @@ def main():
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--end", type=float, default=0.0)
     ap.add_argument("--low", type=float, default=-0.75, help="avg_logprob 低于此值进入复核清单")
+    ap.add_argument("--window", type=float, default=600.0,
+                    help="每次送进模型的音频秒数；内存只随它增长，与节目总长无关")
     ap.add_argument("--fresh", action="store_true", help="忽略已有进度，覆盖 outdir 里的 segments.jsonl")
     args = ap.parse_args()
 
@@ -159,14 +197,6 @@ def main():
     with open(done_path, "w", encoding="utf-8") as fh:
         json.dump({"audio": fp, "next_start": start}, fh)
 
-    t_dec = time.time()
-    audio = decode(args.audio, start, args.end)
-    dur = len(audio) / SR
-    print(f"[decode] {dur:.1f}s 音频，耗时 {time.time() - t_dec:.1f}s", flush=True)
-    if dur < 0.5:
-        print("[done] 没有剩余音频需要转写", flush=True)
-        return
-
     cc = None
     try:
         from opencc import OpenCC
@@ -181,19 +211,15 @@ def main():
     print(f"[load] {args.model} int8 threads={args.threads}，{time.time() - t_load:.1f}s", flush=True)
 
     variants, hotwords = load_terms(args.terms)
+    windows = AudioWindows(iter_pcm(args.audio, start, args.end), start)
     out = open(seg_path, "a" if resume else "w", encoding="utf-8")
     t0 = time.time()
     n = 0
     flagged = 0
     corrections = Counter()
-    segments, info = model.transcribe(
-        audio, language="zh", beam_size=args.beam,
-        hotwords=" ".join(hotwords) if hotwords else None,
-        initial_prompt="以下是普通话简体中文的转写。",
-        vad_filter=True, condition_on_previous_text=False,
-        no_speech_threshold=0.5, word_timestamps=False,
-    )
-    for seg in segments:
+
+    def emit(seg, base):
+        nonlocal n, flagged
         raw = seg.text.strip()
         if cc is not None:
             raw = cc.convert(raw)
@@ -201,14 +227,13 @@ def main():
         text, hits = autocorrect(raw, variants)
         corrections.update(hits)
         rec = {
-            "start": round(start + seg.start, 2),
-            "end": round(start + seg.end, 2),
+            "start": round(base + seg.start, 2),
+            "end": round(base + seg.end, 2),
             "text": text,
             "avg_logprob": round(seg.avg_logprob, 3),
             "no_speech": round(seg.no_speech_prob, 3),
         }
-        risky = bool(re.search(r"[0-9A-Za-z]", text)) or rec["avg_logprob"] < args.low
-        if risky:
+        if re.search(r"[0-9A-Za-z]", text) or rec["avg_logprob"] < args.low:
             flagged += 1
             rec["review"] = True
         out.write(json.dumps(rec, ensure_ascii=False) + "\n")
@@ -216,11 +241,43 @@ def main():
         n += 1
         if n % 50 == 0:
             el = time.time() - t0
-            print(f"  {n} 段 / 走到 {start + seg.end:.0f}s / {el:.0f}s / "
-                  f"{seg.end / max(el, 1e-9):.2f}x", flush=True)
+            print(f"  {n} 段 / 走到 {rec['end']:.0f}s / {el:.0f}s / "
+                  f"{(rec['end'] - begin) / max(el, 1e-9):.2f}x", flush=True)
+        return rec["end"]
+
+    begin = pos = start
+    while True:
+        audio, last = windows.get(pos, args.window)
+        if len(audio) < SR // 2:
+            pos += len(audio) / SR
+            break
+        segments, _ = model.transcribe(
+            audio, language="zh", beam_size=args.beam,
+            hotwords=" ".join(hotwords) if hotwords else None,
+            initial_prompt="以下是普通话简体中文的转写。",
+            vad_filter=True, condition_on_previous_text=False,
+            no_speech_threshold=0.5, word_timestamps=False,
+        )
+        # 非最后一个窗口时，末段可能被窗口边界截断：丢掉它，下个窗口从前一段结尾重转
+        pending, kept_end = None, None
+        for seg in segments:
+            if pending is not None:
+                kept_end = emit(pending, pos)
+            pending = seg
+        if pending is not None and (last or kept_end is None):
+            kept_end = emit(pending, pos)
+        win_end = pos + len(audio) / SR
+        pos = win_end if last or kept_end is None else kept_end
+        with open(done_path, "w", encoding="utf-8") as fh:
+            json.dump({"audio": fp, "next_start": round(pos, 2)}, fh)
+        if last:
+            break
+    dur = pos - begin
+    if n == 0 and dur < 0.5:
+        out.close()
+        print("[done] 没有剩余音频需要转写", flush=True)
+        return
     out.close()
-    with open(done_path, "w", encoding="utf-8") as fh:
-        json.dump({"audio": fp, "next_start": round(start + dur, 2)}, fh)
     wall = time.time() - t0
     print(f"[done] {n} 段，{dur:.0f}s 音频用 {wall:.0f}s（{dur / max(wall, 1e-9):.2f}x 实时），"
           f"复核 {flagged} 段，自动订正 {sum(corrections.values())} 处", flush=True)

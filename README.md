@@ -62,6 +62,15 @@ python3 make_review.py out/segments.jsonl out
 产出：`segments.jsonl`（逐段，含 avg_logprob 与 review 标记）、`blocks.txt`（约 25 秒一块的阅读稿）、`review.md`（需人工看的段）。
 `terms.json` 放热词与错写映射；改完词典可用 `python3 fixterms.py out/segments.jsonl` 不加载模型直接验证命中。
 
+**长节目与内存**：音频按 `--window`（默认 600 秒）分窗流式解码、逐窗送模型，内存不随节目时长增长。实测（Docker `--cpus 4 --memory 3.95g`，turbo / beam1 / 4 线程）：
+
+| 音频时长 | 旧版（整段送入） | 现版（600 秒分窗） |
+|---|---|---|
+| 15 分钟 | 峰值 3.06 GB | — |
+| 2 小时 | 峰值 4.2 GB，被 OOM `Killed` | 峰值 2.35 GB，1901 s 跑完（3.79×） |
+
+窗口边界处的末段会丢弃并从上一段结尾重转，避免把一句话切成两半。
+
 **续跑**：中断后用同样的命令重跑即可，会从 `segments.jsonl` 最后一段的结束时间接着转；`--start/--end` 可分段跑，结果追加到同一文件。要从头来加 `--fresh`。
 
 **开发**：`pip install -r requirements-dev.txt && ruff check . && pytest -q`（单测不需要下载模型）。

@@ -37,6 +37,7 @@
 
 2. **3.95 GiB → 批量推理必然 OOM。**
    medium int8 单实例常驻约 1.5 GiB；`BatchedInferencePipeline(batch_size=8)` 直接 `Killed`。想用批量，内存至少 16 GiB。
+   整段音频一次送入也会 OOM：2 小时音频峰值 4.2 GB 被杀；`transcribe_fast.py` 因此按 600 秒分窗，同一音频峰值降到 2.35 GB。
 
 3. **有 AVX-512F 不等于能吃到它。**
    CTranslate2 的 int8 CPU kernel 主要走 AVX2 路径，倍速不能按指令集宣传值外推。
