@@ -67,3 +67,7 @@ python3 make_review.py out/segments.jsonl out
 **开发**：`pip install -r requirements-dev.txt && ruff check . && pytest -q`（单测不需要下载模型）。
 
 脚本：`transcribe_fast.py`（主流水线）、`env_report.py`（环境自检，出 JSON 便于贴 issue 对比）、`make_review.py`（成稿整理）、`fixterms.py`（词典订正验证）、`bench/bench.py`（横评台，需要自备切片与参考稿）、`bench/cascade_full.py`（级联实验，结论为不采用）。
+
+## 许可
+
+代码以 [MIT](LICENSE) 协议开源。音频与逐字稿不在仓库内，不受此协议覆盖。
